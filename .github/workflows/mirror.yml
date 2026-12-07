@@ -24,18 +24,6 @@ jobs:
           repository: serafinav/serafinav.github.io
           ref: main
           fetch-depth: 0
-      # Mirror lags the source by ~24h (user request 2026-12-07): publish the
-      # newest source commit that is at least 24 hours old, not HEAD.
-      - name: pick source commit from 24 hours ago
-        run: |
-          SHA=$(git rev-list -1 --before="24 hours ago" HEAD)
-          if [ -z "$SHA" ]; then
-            echo "::error::no source commit older than 24h; keeping current deployment"
-            exit 1
-          fi
-          echo "HEAD=$(git rev-parse HEAD) $(git log -1 --format=%cI HEAD)"
-          echo "PUBLISH=$SHA $(git log -1 --format=%cI $SHA)"
-          git checkout -q "$SHA"
       # Rewrite in-site <a> links to https://jiba.cu.ma/<same path> (css/js/img stay on mirror),
       # ensure top/bottom mirror notice + backup link in top bar. Skips _author/. (user, 2026-12-07)
       - name: rewrite links to jiba.cu.ma + mirror bar
