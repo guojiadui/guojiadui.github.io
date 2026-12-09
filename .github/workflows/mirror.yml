@@ -1,7 +1,11 @@
 name: mirror
+# 2026-12-09 (Fiona): this Pages site is the primary, indexable site https://gjdrb.com — a real-time copy of jiba.cu.ma.
+# All rewrites (canonical/og:url/links/sitemaps -> gjdrb.com, *.php -> https://jiba.cu.ma, no noindex, no mirror bar)
+# are done upstream by serafinav/guojiadui mirror-sync before it pushes serafinav/serafinav.github.io; this workflow
+# only deploys that repo as-is. Scheduled runs check every 10 minutes and deploy only when the source commit changed.
 on:
   schedule:
-    - cron: "40 * * * *"
+    - cron: "*/10 * * * *"
   workflow_dispatch:
   push:
     branches: [main]
@@ -11,9 +15,30 @@ permissions:
   id-token: write
 concurrency:
   group: pages
-  cancel-in-progress: true
+  cancel-in-progress: false
 jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.src.outputs.sha }}
+      run: ${{ steps.go.outputs.run }}
+    steps:
+      - id: src
+        run: echo "sha=$(git ls-remote https://github.com/serafinav/serafinav.github.io.git refs/heads/main | cut -f1)" >> "$GITHUB_OUTPUT"
+      - id: seen
+        uses: actions/cache/restore@v4
+        with:
+          path: .deployed-src
+          key: deployed-${{ steps.src.outputs.sha }}
+          lookup-only: true
+      - id: go
+        run: |
+          if [ "${{ github.event_name }}" = "schedule" ] && [ "${{ steps.seen.outputs.cache-hit }}" = "true" ]; then
+            echo "source ${{ steps.src.outputs.sha }} already deployed — skip"; echo "run=false" >> "$GITHUB_OUTPUT"
+          else echo "deploy source ${{ steps.src.outputs.sha }}"; echo "run=true" >> "$GITHUB_OUTPUT"; fi
   deploy:
+    needs: check
+    if: needs.check.outputs.run == 'true'
     runs-on: ubuntu-latest
     environment:
       name: github-pages
@@ -22,92 +47,35 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: serafinav/serafinav.github.io
-          ref: main
-          fetch-depth: 0
-      # Rewrite in-site <a> links to https://jiba.cu.ma/<same path> (css/js/img stay on mirror),
-      # ensure top/bottom mirror notice + backup link in top bar. Skips _author/. (user, 2026-12-07)
-      - name: rewrite links to jiba.cu.ma + mirror bar
+          ref: ${{ needs.check.outputs.sha }}
+          path: site
+      # safety net only: strip any leftover mirror bar / noindex from older snapshots (normally a no-op)
+      - name: cleanup leftovers
         run: |
-          python3 - . <<'PY'
-          import os, re, sys, html
-          from urllib.parse import urljoin, urlsplit, urlunsplit
-          root = sys.argv[1] if len(sys.argv) > 1 else '.'
-          MIRROR = 'guojiadui.github.io'
-          MAIN = 'https://jiba.cu.ma/'
-          BACKUP = '<a href="https://guojiadui.github.io/" style="color:#b00020;text-decoration:underline">主站打不开？点这里看备用</a>'
-          SEG = re.compile(r'(<script\b.*?</script\s*>|<style\b.*?</style\s*>|<!--.*?-->|<div class="jb-mirror-note"[^>]*>.*?</div>)', re.S | re.I)
-          A = re.compile(r'(<a\b[^>]*?\shref\s*=\s*)(["\'])(.*?)\2', re.S | re.I)
-          ASSET = re.compile(r'\.(css|js|mjs|png|jpe?g|gif|svg|webp|avif|ico|woff2?|ttf|otf|map)$', re.I)
-          CAN = re.compile(r'<link[^>]*rel=["\']canonical["\'][^>]*>', re.I)
+          rm -rf site/.git
+          python3 - site <<'PY'
+          import os, re, sys
+          root = sys.argv[1]; n = 0
           NOTE = re.compile(r'<div class="jb-mirror-note"[^>]*>.*?</div>\n?', re.S)
-          STY = ('margin:0;padding:6px 12px;background:#fff8e1;color:#5d4300;border-%s:1px solid #f0d58a;'
-                 'font:13px/1.6 -apple-system,\'PingFang SC\',\'Microsoft YaHei\',sans-serif;text-align:center;word-break:break-all')
-
-          def note(url, pos):
-              u = html.escape(url, quote=True)
-              extra = ' ｜ ' + BACKUP if pos == 'top' else ''
-              return ('<div class="jb-mirror-note" data-pos="%s" style="%s">本站是 jiba.cu.ma 的官方镜像，原始数据来自 jiba.cu.ma，每日更新以原站为准 → '
-                      '<a href="%s" style="color:#b00020;text-decoration:underline">%s</a>%s</div>') % (pos, STY % ('bottom' if pos == 'top' else 'top'), u, u, extra)
-
-          def fix_href(page, raw):
-              h = html.unescape(raw).strip()
-              if not h or h.startswith('#') or any(c in h for c in '\'"\\<>{}`') or re.match(r'[a-z][a-z0-9+.-]*:(?!//)', h, re.I) and not h.lower().startswith(('http:', 'https:')):
-                  return raw
-              u = urlsplit(urljoin(page, h))
-              if u.hostname != MIRROR or ASSET.search(u.path):
-                  return raw
-              return html.escape(urlunsplit(('https', 'jiba.cu.ma', u.path or '/', u.query, u.fragment)), quote=True)
-
-          pages = links = 0
+          ROB = re.compile(r'<meta[^>]*name=["\']robots["\'][^>]*noindex[^>]*>\n?', re.I)
           for d, ds, fs in os.walk(root):
-              ds[:] = [x for x in ds if x not in ('.git', '_author')]
+              ds[:] = [x for x in ds if x not in ('.git', '_author', 'mail', '.github')]
               for f in fs:
-                  if not f.endswith('.html'):
-                      continue
-                  p = os.path.join(d, f)
-                  s = open(p, encoding='utf-8', errors='surrogateescape').read()
-                  if '<body' not in s.lower() or '</head>' not in s:
-                      continue
-                  rel = os.path.relpath(p, root).replace(os.sep, '/')
-                  page = 'https://%s/%s' % (MIRROR, rel)
-                  cnt = [0]
-                  def sub_a(m):
-                      new = fix_href(page, m.group(3))
-                      if new != m.group(3):
-                          cnt[0] += 1
-                      return m.group(1) + m.group(2) + new + m.group(2)
-                  parts = SEG.split(s)
-                  for i in range(0, len(parts), 2):
-                      parts[i] = A.sub(sub_a, parts[i])
-                  s2 = ''.join(parts)
-                  # mirror notice (same as ghmirror/mirror_notice.py) + backup link in top bar
-                  rp = '' if rel == 'index.html' else (rel[:-10] if rel.endswith('/index.html') else rel)
-                  url = MAIN + rp
-                  s2 = NOTE.sub('', s2)
-                  m = CAN.search(s2)
-                  if m:
-                      hh = re.search(r'href=["\']([^"\']+)', m.group(0))
-                      if hh and hh.group(1).startswith(MAIN):
-                          url = hh.group(1)
-                      else:
-                          s2 = s2.replace(m.group(0), '<link rel="canonical" href="%s">' % url, 1)
-                  else:
-                      s2 = s2.replace('</head>', '<link rel="canonical" href="%s">\n</head>' % url, 1)
-                  b = re.search(r'<body\b[^>]*>(?:<i hidden data-jb="[A-Za-z0-9+/=]*">[\u2060\u200b\u200c]*</i>)?', s2, re.I)
-                  if b:
-                      s2 = s2[:b.end()] + note(url, 'top') + s2[b.end():]
-                      i = s2.lower().rfind('</body>')
-                      s2 = (s2[:i] + note(url, 'bottom') + '\n' + s2[i:]) if i >= 0 else s2 + note(url, 'bottom')
-                  if s2 != s:
-                      open(p, 'w', encoding='utf-8', errors='surrogateescape').write(s2)
-                      pages += 1
-                      links += cnt[0]
-          print('mirror-rewrite: %d pages changed, %d links -> jiba.cu.ma' % (pages, links))
+                  if not f.endswith('.html'): continue
+                  p = os.path.join(d, f); s = open(p, encoding='utf-8', errors='surrogateescape').read()
+                  s2 = ROB.sub('', NOTE.sub('', s))
+                  if s2 != s: open(p, 'w', encoding='utf-8', errors='surrogateescape').write(s2); n += 1
+          print('cleanup: %d pages' % n)
           PY
-      - run: rm -rf .git
+          echo "${{ needs.check.outputs.sha }}" > .deployed-src
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
-          path: .
+          path: site
       - id: d
         uses: actions/deploy-pages@v4
+      - uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: .deployed-src
+          key: deployed-${{ needs.check.outputs.sha }}
